@@ -1,0 +1,29 @@
+Build (32-bit release)
+=======================
+
+Prereqs (Mint/Ubuntu):
+    sudo apt install glslc gcc-multilib g++-multilib libc6-dev-i386
+
+Rust target:
+    rustup target add i686-unknown-linux-gnu
+
+Build:
+    cargo xbuild --release --target i686-unknown-linux-gnu
+
+Output:
+    target/i686-unknown-linux-gnu/release/
+      - libxrizer.so
+      - openvrpaths.vrpath
+
+Build (64-bit release)
+======================
+
+    cargo xbuild --release
+    # output: target/release/
+
+Usage
+=====
+
+Point OpenVR games at this directory via either:
+  1. $XDG_CONFIG_HOME/openvr/openvrpaths.vrpath  (add path to "runtime")
+  2. VR_OVERRIDE=/path/to/xrizer %command%       (Steam launch option)
