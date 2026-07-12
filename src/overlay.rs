@@ -9,7 +9,7 @@ use log::{debug, trace};
 use openvr as vr;
 use openxr as xr;
 use slotmap::{Key, KeyData, SecondaryMap, SlotMap, new_key_type};
-use std::f32::consts::{FRAC_1_SQRT_2, PI};
+use std::f32::consts::PI;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{collections::HashMap, ops::Deref};
@@ -72,92 +72,65 @@ impl OverlayMan {
     }
 
     pub fn set_skybox(&self, textures: &[vr::Texture_t]) -> Result<(), vr::EVRCompositorError> {
-        // We don't yet follow HMD position, so the skybox needs to be
-        // big enough so that the user never leaves it
-        const SKYBOX_SIZE: f32 = 500.0;
+        // Port of OpenComposite's SetSkyboxOverride behaviour: submit the first
+        // provided texture as a flat quad in front of the user. This is designed
+        // around rFactor2/GTR2 style loading screens where the "skybox" is really
+        // just a static image the game expects to be displayed while it prepares
+        // the scene. Handles both the 1..=2 (equirect) and 6 (cubemap) counts by
+        // simply taking pTextures[0] in either case.
+        let Some(texture) = textures.first() else {
+            return Err(vr::EVRCompositorError::RequestFailed);
+        };
 
         self.clear_skybox();
 
         let mut overlays = self.overlays.write().unwrap();
         let mut skybox = self.skybox.write().unwrap();
 
-        match textures.len() {
-            1..=2 => {
-                // only single equirect supported for now, ignore any 2nd one
-                let texture = textures.first().unwrap();
-                let name = CString::new("__xrizer_skybox").unwrap();
-                let key = overlays.insert(Overlay::new(name.clone(), name));
-                let overlay = overlays.get_mut(key).unwrap();
+        let name = CString::new("__xrizer_skybox").unwrap();
+        let key = overlays.insert(Overlay::new(name.clone(), name));
+        let overlay = overlays.get_mut(key).unwrap();
 
-                self.get_real_session_data(texture, overlay.bounds)
-                    .and_then(|data| overlay.set_texture(key, data, *texture))
-                    .map_err(|_| vr::EVRCompositorError::InvalidTexture)?;
-                overlay.visible = true;
-                overlay.width = SKYBOX_SIZE; // for equirect this becomes radius
-                overlay.kind = OverlayKind::Sphere;
-                overlay.z_order = SKYBOX_Z_ORDER;
+        overlay.kind = OverlayKind::Quad;
+        overlay.z_order = SKYBOX_Z_ORDER;
+        overlay.width = 1.0;
+        overlay.visible = true;
+        // Head-locked quad slightly in front of the user, matching OC's pose/size.
+        overlay.transform = Some((
+            vr::ETrackingUniverseOrigin::Seated,
+            vr::HmdMatrix34_t {
+                m: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, -0.65],
+                ],
+            },
+        ));
+
+        let res = self
+            .get_real_session_data(texture, overlay.bounds)
+            .and_then(|data| overlay.set_texture(key, data, *texture));
+
+        match res {
+            Ok(()) => {
                 skybox.push(key);
+                Ok(())
             }
-            6 => {
-                for (idx, texture) in textures.iter().enumerate() {
-                    // 6 quads forming a cursed box
-                    let name = CString::new(format!("__xrizer_skybox_{idx}")).unwrap();
-                    let key = overlays.insert(Overlay::new(name.clone(), name));
-                    let overlay = overlays.get_mut(key).unwrap();
-                    self.get_real_session_data(texture, overlay.bounds)
-                        .and_then(|data| overlay.set_texture(key, data, *texture))
-                        .map_err(|_| vr::EVRCompositorError::InvalidTexture)?;
-                    overlay.visible = true;
-                    overlay.width = SKYBOX_SIZE * 2.0;
-                    overlay.kind = OverlayKind::Quad;
-                    overlay.z_order = SKYBOX_Z_ORDER;
-
-                    #[rustfmt::skip]
-                    const QUAD_POSES: [xr::Posef; 6] = [
-                        xr::Posef { // front
-                            position: xr::Vector3f { x: 0.0, y: 0.0, z: -SKYBOX_SIZE },
-                            orientation: xr::Quaternionf { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
-                        },
-                        xr::Posef { // back
-                            position: xr::Vector3f { x: 0.0, y: 0.0, z: SKYBOX_SIZE },
-                            orientation: xr::Quaternionf { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
-                        },
-                        xr::Posef { // left
-                            position: xr::Vector3f { x: SKYBOX_SIZE, y: 0.0, z: 0.0 },
-                            orientation: xr::Quaternionf { x: -FRAC_1_SQRT_2, y: 0.0, z: FRAC_1_SQRT_2, w: 0.0 },
-                        },
-                        xr::Posef { // right
-                            position: xr::Vector3f { x: -SKYBOX_SIZE, y: 0.0, z: 0.0 },
-                            orientation: xr::Quaternionf { x: FRAC_1_SQRT_2, y: 0.0, z: FRAC_1_SQRT_2, w: 0.0 },
-                        },
-                        xr::Posef { // up
-                            position: xr::Vector3f { x: 0.0, y: SKYBOX_SIZE, z: 0.0 },
-                            orientation: xr::Quaternionf {x: 0.0, y: -FRAC_1_SQRT_2, z: FRAC_1_SQRT_2, w: 0.0 },
-                        },
-                        xr::Posef { // down
-                            position: xr::Vector3f { x: 0.0, y: -SKYBOX_SIZE, z: 0.0 },
-                            orientation: xr::Quaternionf {x: 0.0, y: FRAC_1_SQRT_2, z: FRAC_1_SQRT_2, w: 0.0 },
-                        },
-                    ];
-
-                    overlay.transform = Some((
-                        vr::ETrackingUniverseOrigin::Standing,
-                        QUAD_POSES[idx].into(),
-                    ));
-
-                    skybox.push(key);
-                }
+            Err(_) => {
+                overlays.remove(key);
+                log::warn!("Could not create swapchain for skybox texture; skipping");
+                // Don't fail the game — just silently drop the skybox request.
+                Ok(())
             }
-            _ => unreachable!(),
         }
-
-        Ok(())
     }
 
     pub fn clear_skybox(&self) {
-        // No-op: dropping the skybox overlays cascades into VulkanData::drop
-        // which panics on device_wait_idle -> ERROR_DEVICE_LOST. Skybox is
-        // not rendered anyway, so skip the cleanup.
+        let mut skybox = self.skybox.write().unwrap();
+        let mut overlays = self.overlays.write().unwrap();
+        for key in skybox.drain(..) {
+            overlays.remove(key);
+        }
     }
 
     pub fn get_layers<'a, G: xr::Graphics>(
@@ -221,8 +194,7 @@ impl OverlayMan {
                     $ty::new()
                         .space(space)
                         .layer_flags(
-                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                                | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
                         )
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .sub_image(
@@ -461,6 +433,8 @@ pub struct OverlaySessionData {
 enum OverlayKind {
     Quad,
     Curved { curvature: f32 },
+    // Reserved for future KHR_composition_layer_equirect2 skybox path.
+    #[allow(dead_code)]
     Sphere,
 }
 
@@ -470,6 +444,10 @@ struct Overlay {
     /// Only allowed to be Some if KHR_composition_layer_color_scale_bias is active
     alpha: Option<f32>,
     width: f32,
+    /// Scale factors from the transform matrix diagonal (m[0][0], m[1][1]).
+    /// Applied to the quad size like OpenComposite does, so games that encode
+    /// non-unit scale in the transform get the size they expect.
+    scale: (f32, f32),
     visible: bool,
     kind: OverlayKind,
     z_order: i64,
@@ -486,6 +464,7 @@ impl Overlay {
             name,
             alpha: None,
             width: 1.0,
+            scale: (1.0, 1.0),
             visible: false,
             kind: OverlayKind::Quad,
             z_order: 0,
@@ -552,34 +531,42 @@ impl Overlay {
                 debug!("received invalid overlay texture handle");
                 return Err(vr::EVROverlayError::InvalidTexture);
             };
-            let tex_swapchain_info =
+            let mut tex_swapchain_info =
                 backend.swapchain_info_for_texture(b_texture, texture_bounds, texture.eColorSpace);
-            let mut create_swapchain = || {
+            // OpenComposite creates overlay swapchains with arraySize=1; some runtimes (e.g. Monado)
+            // do not render quad layers correctly when a multi-array swapchain is used.
+            tex_swapchain_info.array_size = 1;
+            let mut create_swapchain = || -> Result<SwapchainData<G::Api>, vr::EVROverlayError> {
                 let mut info = backend.swapchain_info_for_texture(
                     b_texture,
                     texture_bounds,
                     texture.eColorSpace,
                 );
+                info.array_size = 1;
                 let initial_format = info.format;
                 session_data.check_format::<G>(&mut info);
-                let swapchain = session_data.create_swapchain(&info).unwrap();
+                let swapchain = session_data.create_swapchain(&info).map_err(|e| {
+                    log::warn!("create_swapchain failed for overlay: {e:?}");
+                    vr::EVROverlayError::InvalidTexture
+                })?;
                 let images = swapchain
                     .enumerate_images()
                     .expect("Couldn't enumerate swapchain images");
                 backend.store_swapchain_images(images, info.format);
-                SwapchainData {
+                Ok(SwapchainData {
                     swapchain,
                     info,
                     initial_format,
-                }
+                })
             };
             let swapchain = {
-                let data = map
-                    .entry(key)
-                    .unwrap()
-                    .or_insert_with(&mut create_swapchain);
+                let entry = map.entry(key).unwrap();
+                let data = match entry {
+                    slotmap::secondary::Entry::Occupied(o) => o.into_mut(),
+                    slotmap::secondary::Entry::Vacant(v) => v.insert(create_swapchain()?),
+                };
                 if !is_usable_swapchain(&data.info, data.initial_format, &tex_swapchain_info) {
-                    *data = create_swapchain();
+                    *data = create_swapchain()?;
                 }
                 &mut data.swapchain
             };

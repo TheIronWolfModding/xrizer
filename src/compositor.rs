@@ -645,6 +645,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
         true
     }
     fn PostPresentHandoff(&self) {
+        trace!("PostPresentHandoff entered");
         #[macros::any_graphics(DynFrameController)]
         fn end_frame<G: GraphicsBackend + 'static>(
             ctrl: &mut FrameController<G>,
@@ -674,6 +675,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
         let system = self.system.force(|i| System::new(self.openxr.clone(), i));
         let display_time = self.openxr.display_time.get();
         let overlays = self.overlays.get();
+        trace!("presenting frame: acquired system + overlays");
 
         ctrl.with_any_graphics_mut::<end_frame>((
             &session_data,
@@ -681,6 +683,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
             display_time,
             overlays.as_deref(),
         ));
+        trace!("presenting frame: end_frame returned");
 
         self.frame_state
             .lock()
@@ -880,25 +883,24 @@ impl vr::IVRCompositor029_Interface for Compositor {
         self.focused.call_once(|| {});
         {
             let session_data = self.openxr.session_data.get();
-            let timing_mode = *self.timing_mode.lock().unwrap();
-            if matches!(
-                timing_mode,
-                vr::EVRCompositorTimingMode::Implicit
-                    | vr::EVRCompositorTimingMode::Explicit_RuntimePerformsPostPresentHandoff
-            ) && *self.frame_state.lock().unwrap() == FrameState::Begun
-            {
+
+            // Match OpenComposite's WaitForTrackingData: close any pending frame
+            // (i.e. one that was begun but never submitted, e.g. overlay-only menus)
+            // and then wait + begin the next one. This ensures overlay layers
+            // actually reach the compositor even when the game never calls Submit
+            // or PostPresentHandoff.
+            let cur_state = *self.frame_state.lock().unwrap();
+            trace!("WaitGetPoses entry state: {cur_state:?}");
+            if cur_state == FrameState::Waited {
+                // Previous cycle waited but never began (e.g. overlay-only). Begin
+                // it now so we can immediately end it with the current overlays.
+                self.maybe_begin_frame(&session_data);
+            }
+            if *self.frame_state.lock().unwrap() == FrameState::Begun {
                 self.PostPresentHandoff();
             }
-
-            if *self.frame_state.lock().unwrap() == FrameState::Waited {
-                // discard frame
-                self.maybe_begin_frame(&session_data);
-            }
             self.maybe_wait_frame(&session_data);
-
-            if timing_mode == vr::EVRCompositorTimingMode::Implicit {
-                self.maybe_begin_frame(&session_data);
-            }
+            self.maybe_begin_frame(&session_data);
         }
         if let Some(system) = self.system.get() {
             system.reset_views();
@@ -1292,6 +1294,13 @@ impl<G: GraphicsBackend> FrameController<G> {
         for<'b> &'b crate::overlay::AnySwapchainMap:
             TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
     {
+        trace!(
+            "end_frame: should_render={} submitting_null={} eyes_submitted=[{}, {}]",
+            self.should_render,
+            self.submitting_null,
+            self.eyes_submitted[0].is_some(),
+            self.eyes_submitted[1].is_some(),
+        );
         let mut proj_layer_views = Vec::new();
 
         if self.should_render
@@ -1364,10 +1373,13 @@ impl<G: GraphicsBackend> FrameController<G> {
         }
         let overlay_layers;
         if let Some(overlay_man) = overlays {
+            trace!("end_frame: calling get_layers");
             overlay_layers = overlay_man.get_layers(session_data, self.app_fade_grid);
+            trace!("end_frame: get_layers returned {} layers", overlay_layers.len());
             layers.extend(overlay_layers.iter().map(Deref::deref));
         }
 
+        trace!("end_frame: calling stream.end with {} layers", layers.len());
         self.stream
             .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
             .unwrap();
