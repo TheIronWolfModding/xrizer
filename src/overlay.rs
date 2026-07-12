@@ -91,18 +91,24 @@ impl OverlayMan {
         let key = overlays.insert(Overlay::new(name.clone(), name));
         let overlay = overlays.get_mut(key).unwrap();
 
-        overlay.kind = OverlayKind::Quad;
+        overlay.kind = OverlayKind::Curved { curvature: 1.0 };
         overlay.z_order = SKYBOX_Z_ORDER;
-        overlay.width = 1.0;
+        overlay.scale = (1.0, 1.0);
+        // Wide enough to fill most of the forward view; height derived from
+        // texture aspect. Distance is set via the transform below and used as
+        // the cylinder radius (see get_layers).
+        overlay.width = 4.0;
         overlay.visible = true;
-        // Head-locked quad slightly in front of the user, matching OC's pose/size.
+        // Curved surface a couple of meters in front of the user. The distance
+        // becomes the cylinder radius, so the "forward" texture wraps around
+        // the user's head rather than sitting on a flat plane.
         overlay.transform = Some((
             vr::ETrackingUniverseOrigin::Seated,
             vr::HmdMatrix34_t {
                 m: [
                     [1.0, 0.0, 0.0, 0.0],
                     [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, -0.65],
+                    [0.0, 0.0, 1.0, -2.0],
                 ],
             },
         ));
@@ -158,9 +164,9 @@ impl OverlayMan {
             if !overlay.visible {
                 continue;
             }
-            if overlay.z_order == SKYBOX_Z_ORDER && !render_skybox {
-                continue;
-            }
+            // Skybox is always shown (independent of app_fade_grid) so games that
+            // never enable the fade grid still get their loading-screen image.
+            let _ = render_skybox;
             let Some(rect) = overlay.rect else {
                 continue;
             };
