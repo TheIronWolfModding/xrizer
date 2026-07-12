@@ -226,12 +226,25 @@ impl OverlayMan {
             match overlay.kind {
                 OverlayKind::Quad => {
                     use xr::CompositionLayerQuad;
+                    // OC-style size: width = widthMeters * scaleX,
+                    //                height = widthMeters * scaleY / aspect
+                    let aspect = if rect.extent.height > 0 {
+                        rect.extent.width as f32 / rect.extent.height as f32
+                    } else {
+                        1.0
+                    };
+                    let quad_w = overlay.width * overlay.scale.0;
+                    let quad_h = overlay.width * overlay.scale.1 / aspect;
+                    trace!(
+                        "quad {:?}: width={} scale=({},{}) aspect={} -> size ({}x{}) pose {:?}",
+                        overlay.name, overlay.width, overlay.scale.0, overlay.scale.1,
+                        aspect, quad_w, quad_h, pose,
+                    );
                     let layer = layer_init!(CompositionLayerQuad)
                         .pose(pose)
                         .size(xr::Extent2Df {
-                            width: overlay.width,
-                            height: rect.extent.height as f32 * overlay.width
-                                / rect.extent.width as f32,
+                            width: quad_w,
+                            height: quad_h,
                         });
 
                     let layer = lifetime_extend!(CompositionLayerQuad, layer);
@@ -240,9 +253,22 @@ impl OverlayMan {
                     layers.push((overlay.z_order, layer));
                 }
                 // SetOverlayCurvature checks for khr_composition_layer_cylinder
-                OverlayKind::Curved { curvature } => {
-                    let radius = overlay.width / (2.0 * PI * curvature);
+                OverlayKind::Curved { curvature: _ } => {
+                    // OpenVR curvature semantics don't map cleanly to OpenXR's
+                    // cylinder radius. Instead, curve the overlay around the
+                    // user's origin in the overlay's reference space: use the
+                    // distance from origin to the requested pose position as
+                    // the cylinder radius. This produces a natural "curved
+                    // screen" effect wrapping around the user's head.
+                    let width = overlay.width * overlay.scale.0;
                     let pos = vec3(pose.position.x, pose.position.y, pose.position.z);
+                    let distance = pos.length().max(0.01);
+                    let radius = distance;
+                    let angle = width / radius;
+                    trace!(
+                        "cylinder {:?}: width={} distance={} -> radius={} angle={} pose {:?}",
+                        overlay.name, width, distance, radius, angle, pose,
+                    );
                     let rot = Quat::from_xyzw(
                         pose.orientation.x,
                         pose.orientation.y,
@@ -251,13 +277,13 @@ impl OverlayMan {
                     );
 
                     let center = pos + rot.mul_vec3(Vec3::Z * radius);
-                    let angle = 2.0 * (overlay.width / (2.0 * radius));
+                    let angle = 2.0 * (width / (2.0 * radius));
 
                     use xr::CompositionLayerCylinderKHR;
                     let layer = layer_init!(CompositionLayerCylinderKHR)
                         .radius(radius)
                         .central_angle(angle)
-                        .aspect_ratio(rect.extent.height as f32 / rect.extent.width as f32)
+                        .aspect_ratio(rect.extent.width as f32 / rect.extent.height as f32)
                         .pose(xr::Posef {
                             orientation: pose.orientation,
                             position: xr::Vector3f {
@@ -531,8 +557,13 @@ impl Overlay {
                 debug!("received invalid overlay texture handle");
                 return Err(vr::EVROverlayError::InvalidTexture);
             };
+            // Force Linear color space for overlays so the swapchain format matches
+            // the source texture format (no sRGB conversion). Matches OpenComposite's
+            // raw blit behaviour and avoids double-gamma issues when the game uses a
+            // UNORM texture but sends it as "Auto" / "Gamma".
+            let overlay_color_space = vr::EColorSpace::Linear;
             let mut tex_swapchain_info =
-                backend.swapchain_info_for_texture(b_texture, texture_bounds, texture.eColorSpace);
+                backend.swapchain_info_for_texture(b_texture, texture_bounds, overlay_color_space);
             // OpenComposite creates overlay swapchains with arraySize=1; some runtimes (e.g. Monado)
             // do not render quad layers correctly when a multi-array swapchain is used.
             tex_swapchain_info.array_size = 1;
@@ -540,7 +571,7 @@ impl Overlay {
                 let mut info = backend.swapchain_info_for_texture(
                     b_texture,
                     texture_bounds,
-                    texture.eColorSpace,
+                    overlay_color_space,
                 );
                 info.array_size = 1;
                 let initial_format = info.format;
@@ -552,6 +583,14 @@ impl Overlay {
                 let images = swapchain
                     .enumerate_images()
                     .expect("Couldn't enumerate swapchain images");
+                debug!(
+                    "overlay swapchain created: format={:?} (initial={:?}) size={}x{} array={}",
+                    G::to_nice_format(info.format),
+                    G::to_nice_format(initial_format),
+                    info.width,
+                    info.height,
+                    info.array_size,
+                );
                 backend.store_swapchain_images(images, info.format);
                 Ok(SwapchainData {
                     swapchain,
@@ -1098,6 +1137,16 @@ impl vr::IVROverlay028_Interface for OverlayMan {
             vr::EVROverlayError::InvalidParameter
         } else {
             let transform = unsafe { transform.read() };
+            // Preserve the diagonal scale (like OpenComposite does) before
+            // decomposing to a pose which discards it.
+            let scale = (transform.m[0][0], transform.m[1][1]);
+            debug!(
+                "raw transform matrix for {:?}:\n  [{:.4} {:.4} {:.4} {:.4}]\n  [{:.4} {:.4} {:.4} {:.4}]\n  [{:.4} {:.4} {:.4} {:.4}]",
+                overlay.name,
+                transform.m[0][0], transform.m[0][1], transform.m[0][2], transform.m[0][3],
+                transform.m[1][0], transform.m[1][1], transform.m[1][2], transform.m[1][3],
+                transform.m[2][0], transform.m[2][1], transform.m[2][2], transform.m[2][3],
+            );
             let xr_transform: xr::Posef = transform.into();
             let o = xr_transform.orientation;
             let q = Quat::from_xyzw(o.x, o.y, o.z, o.w).normalize();
@@ -1110,6 +1159,7 @@ impl vr::IVROverlay028_Interface for OverlayMan {
                     w: q.w,
                 },
             };
+            overlay.scale = scale;
             overlay.transform = Some((origin, transform.into()));
             debug!(
                 "set overlay transform origin to {origin:?} for {:?} ({transform:?})",
@@ -1202,9 +1252,17 @@ impl vr::IVROverlay028_Interface for OverlayMan {
             .khr_composition_layer_cylinder
         {
             get_overlay!(self, handle, mut overlay);
-            overlay.kind = OverlayKind::Curved {
-                curvature: value.clamp(0.0, 1.0),
-            };
+            debug!("SetOverlayCurvature {:?} = {value}", overlay.name);
+            // Zero (or near-zero) curvature means "flat" in OpenVR semantics.
+            // Treat as a plain quad rather than a degenerate cylinder (radius=inf).
+            // Matches OpenComposite which no-ops SetOverlayCurvature entirely.
+            if value <= f32::EPSILON {
+                overlay.kind = OverlayKind::Quad;
+            } else {
+                overlay.kind = OverlayKind::Curved {
+                    curvature: value.clamp(0.0, 1.0),
+                };
+            }
         }
         vr::EVROverlayError::None
     }
