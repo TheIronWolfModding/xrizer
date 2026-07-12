@@ -880,23 +880,32 @@ impl vr::IVRCompositor029_Interface for Compositor {
         self.focused.call_once(|| {});
         {
             let session_data = self.openxr.session_data.get();
-
-            // Match OpenComposite's WaitForTrackingData: close any pending frame
-            // (i.e. one that was begun but never submitted, e.g. overlay-only menus)
-            // and then wait + begin the next one. This ensures overlay layers
-            // actually reach the compositor even when the game never calls Submit
-            // or PostPresentHandoff.
-            let cur_state = *self.frame_state.lock().unwrap();
-            if cur_state == FrameState::Waited {
-                // Previous cycle waited but never began (e.g. overlay-only). Begin
-                // it now so we can immediately end it with the current overlays.
-                self.maybe_begin_frame(&session_data);
-            }
-            if *self.frame_state.lock().unwrap() == FrameState::Begun {
+            let timing_mode = *self.timing_mode.lock().unwrap();
+            if matches!(
+                timing_mode,
+                vr::EVRCompositorTimingMode::Implicit
+                    | vr::EVRCompositorTimingMode::Explicit_RuntimePerformsPostPresentHandoff
+            ) && *self.frame_state.lock().unwrap() == FrameState::Begun
+            {
                 self.PostPresentHandoff();
             }
+
+            if *self.frame_state.lock().unwrap() == FrameState::Waited {
+                // Auto-flush pending overlay-only frame: begin it and immediately
+                // submit so overlay layers reach the compositor for games that
+                // never call Submit / PostPresentHandoff (e.g. menu-only frames).
+                // Normal games that submit each frame don't end up in Waited
+                // state here, so this is transparent to them.
+                self.maybe_begin_frame(&session_data);
+                if *self.frame_state.lock().unwrap() == FrameState::Begun {
+                    self.PostPresentHandoff();
+                }
+            }
             self.maybe_wait_frame(&session_data);
-            self.maybe_begin_frame(&session_data);
+
+            if timing_mode == vr::EVRCompositorTimingMode::Implicit {
+                self.maybe_begin_frame(&session_data);
+            }
         }
         if let Some(system) = self.system.get() {
             system.reset_views();
