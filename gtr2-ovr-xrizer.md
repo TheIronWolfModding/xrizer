@@ -40,12 +40,13 @@ into the `[Software\\Wine\\VR]` block worked when `umu-run reg add`
 of the DWORD did not:
 
     "state"=dword:00000001
-    "openvr_vulkan_instance_extensions"="VK_KHR_surface VK_KHR_xlib_surface VK_KHR_xcb_surface VK_KHR_wayland_surface VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_external_fence_capabilities"
-    "openvr_vulkan_device_extensions"="VK_KHR_external_memory VK_KHR_external_semaphore VK_KHR_external_fence VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2 VK_KHR_bind_memory2 VK_KHR_maintenance1 VK_KHR_swapchain"
+    "openvr_vulkan_instance_extensions"=""
+    "openvr_vulkan_device_extensions"=""
 
-The `REG_SZ` values can be almost anything for a D3D9 game like
-GTR2 — the shim only needs them present. GTR2 is D3D9, DXVK doesn't
-actually consume these strings.
+The two extension `REG_SZ` values may be **empty strings**, but the
+keys must **exist** — deleting them causes the shim to bail again.
+Verified 2026-07-10: blanking works, removing does not. For a D3D9
+game like GTR2, DXVK doesn't consume these strings at all.
 
 ### Symptom 2: xrizer log appears but panics
 
@@ -209,41 +210,40 @@ Also ensure the host has `monado-service` running (after
 The full stack that got GTR2/MEEC to connect (tracking + IPC
 green; rendering pending PostPresentHandoff fix):
 
-1. **xrizer 32-bit + 64-bit**, both built with
+1. **xrizer 32-bit + 64-bit**, both built release with
    `--features static-openxr`. Proton loads both shims for a
-   32-bit game; without static-openxr the 32-bit build dlopens
-   the wrong loader inside the container.
-   - `target/i686-unknown-linux-gnu/release/libxrizer.so`
-   - `target/release/libxrizer.so`
-   - Cross symlinks so `bin/vrclient.so` and
-     `bin/linux64/vrclient.so` resolve from either arch's runtime
-     dir.
+   32-bit game; without `static-openxr` the 32-bit build dlopens
+   the wrong loader inside the container. `static-openxr` also
+   means **no system 32-bit OpenXR loader is needed**.
+   - `target/i686-unknown-linux-gnu/release/libxrizer.so` (32-bit)
+   - `target/release/libxrizer.so` (64-bit)
+   - Cross symlink inside the 32-bit tree:
+     `target/i686-unknown-linux-gnu/release/bin/linux64/vrclient.so`
+     → `../../../release/libxrizer.so`, so the 64-bit shim also
+     resolves when `VR_OVERRIDE` points at the 32-bit dir.
 
-2. **32-bit OpenXR loader** installed at
-   `/usr/lib/i386-linux-gnu/libopenxr_loader.so*` (from
-   OpenXR-SDK, built i386).
-
-3. **32-bit Monado client** built with all drivers OFF,
+2. **32-bit Monado client** built with all drivers OFF,
    `XRT_FEATURE_STEAMVR_PLUGIN=OFF`, service-mode ON. Server link
    fails (missing i386 libuvc/libusb/libbsd) — ignored, we only
    need the client. Installed:
-   - `/usr/local/lib/i386-linux-gnu/libopenxr_monado.so`
-   - `/usr/local/lib/i386-linux-gnu/libmonado.so*`
+   - `/usr/local/lib/i386-linux-gnu/libopenxr_monado.so` — the
+     only file the OpenXR loader actually uses. (`libmonado.so*`
+     is the management API and is **not required**.)
    - `/usr/local/share/openxr/1/openxr_monado32.json` with
      `library_path` prefixed `/run/host/...`.
 
-4. **Wine registry populated by hand** in the prefix's
+3. **Wine registry populated by hand** in the prefix's
    `user.reg`, under `[Software\\Wine\\VR]`:
    - `state=dword:00000001`
-   - `openvr_vulkan_instance_extensions` (REG_SZ, arbitrary)
-   - `openvr_vulkan_device_extensions` (REG_SZ, arbitrary)
+   - `openvr_vulkan_instance_extensions` (REG_SZ, may be empty — key must exist)
+   - `openvr_vulkan_device_extensions` (REG_SZ, may be empty — key must exist)
 
-5. **Launch env** (see `launch-xrizer-vr.sh`):
+4. **Launch env** (see `launch-xrizer-vr.sh`):
    - `XR_RUNTIME_JSON=/run/host/usr/local/share/openxr/1/openxr_monado32.json`
    - `PRESSURE_VESSEL_FILESYSTEMS_RW="$XDG_RUNTIME_DIR/monado_comp_ipc:/home/vl/Dev/vr/xrizer"`
    - `VR_OVERRIDE=/home/vl/Dev/vr/xrizer/target/i686-unknown-linux-gnu/release`
 
-6. **Host runtime running first**: `gamemode-start` then
+5. **Host runtime running first**: `gamemode-start` then
    `monado-service` (background). Confirm via
    `client_connected application_name='GTR2'` in monado log.
 
@@ -272,12 +272,15 @@ Do in this order. Each step is independent unless noted.
 
 4. **32-bit Monado client libs**:
    ```
-   sudo rm /usr/local/lib/i386-linux-gnu/libopenxr_monado.so \
-           /usr/local/lib/i386-linux-gnu/libmonado.so*
+   sudo rm /usr/local/lib/i386-linux-gnu/libopenxr_monado.so
    sudo rmdir --ignore-fail-on-non-empty /usr/local/lib/i386-linux-gnu
    ```
+   (`libmonado.so*` was already removed and confirmed unneeded
+   2026-07-10 — that's the management API, not the OpenXR runtime.)
 
-5. **32-bit OpenXR loader** (only if nothing else 32-bit needs it):
+5. **32-bit OpenXR loader** — already removed and confirmed
+   unneeded 2026-07-10 (xrizer's `static-openxr` feature bakes
+   the loader in). If it comes back, remove with:
    `sudo rm /usr/lib/i386-linux-gnu/libopenxr_loader.so*`
 
 6. **32-bit Monado build tree**:
