@@ -557,11 +557,10 @@ impl Overlay {
                 debug!("received invalid overlay texture handle");
                 return Err(vr::EVROverlayError::InvalidTexture);
             };
-            // Force Linear color space for overlays so the swapchain format matches
-            // the source texture format (no sRGB conversion). Matches OpenComposite's
-            // raw blit behaviour and avoids double-gamma issues when the game uses a
-            // UNORM texture but sends it as "Auto" / "Gamma".
-            let overlay_color_space = vr::EColorSpace::Linear;
+            // Use the game's declared color space; the shader manually decodes
+            // sRGB so the SRGB swapchain round-trips correctly through the
+            // compositor's own gamma encoding.
+            let overlay_color_space = texture.eColorSpace;
             let mut tex_swapchain_info =
                 backend.swapchain_info_for_texture(b_texture, texture_bounds, overlay_color_space);
             // OpenComposite creates overlay swapchains with arraySize=1; some runtimes (e.g. Monado)
