@@ -248,11 +248,6 @@ impl OverlayMan {
                     };
                     let quad_w = overlay.width * overlay.scale.0;
                     let quad_h = overlay.width * overlay.scale.1 / aspect;
-                    trace!(
-                        "quad {:?}: width={} scale=({},{}) aspect={} -> size ({}x{}) pose {:?}",
-                        overlay.name, overlay.width, overlay.scale.0, overlay.scale.1,
-                        aspect, quad_w, quad_h, pose,
-                    );
                     let layer = layer_init!(CompositionLayerQuad)
                         .pose(pose)
                         .size(xr::Extent2Df {
@@ -277,11 +272,6 @@ impl OverlayMan {
                     let pos = vec3(pose.position.x, pose.position.y, pose.position.z);
                     let distance = pos.length().max(0.01);
                     let radius = distance;
-                    let angle = width / radius;
-                    trace!(
-                        "cylinder {:?}: width={} distance={} -> radius={} angle={} pose {:?}",
-                        overlay.name, width, distance, radius, angle, pose,
-                    );
                     let rot = Quat::from_xyzw(
                         pose.orientation.x,
                         pose.orientation.y,
@@ -308,25 +298,6 @@ impl OverlayMan {
 
                     let layer = lifetime_extend!(CompositionLayerCylinderKHR, layer);
                     let mut layer = OverlayLayer::from(OverlayLayerInner::Cylinder(layer));
-                    overlay.alpha.iter().for_each(|a| layer.set_alpha(*a));
-                    layers.push((overlay.z_order, layer));
-                }
-                // SetSkyboxOverride checks for khr_composition_layer_equirect2
-                OverlayKind::Sphere => {
-                    const HORIZONTAL_RAD: f32 = 2.0 * PI;
-                    const VERTICAL_RAD_HIGH: f32 = 0.5 * PI;
-                    const VERTICAL_RAD_LOW: f32 = -0.5 * PI;
-
-                    use xr::CompositionLayerEquirect2KHR;
-                    let layer = layer_init!(CompositionLayerEquirect2KHR)
-                        .radius(overlay.width)
-                        .central_horizontal_angle(HORIZONTAL_RAD)
-                        .upper_vertical_angle(VERTICAL_RAD_HIGH)
-                        .lower_vertical_angle(VERTICAL_RAD_LOW)
-                        .pose(pose);
-
-                    let layer = lifetime_extend!(CompositionLayerEquirect2KHR, layer);
-                    let mut layer = OverlayLayer::from(OverlayLayerInner::Equirect2(layer));
                     overlay.alpha.iter().for_each(|a| layer.set_alpha(*a));
                     layers.push((overlay.z_order, layer));
                 }
@@ -436,7 +407,8 @@ pub enum OverlayLayerInner<'a, G: xr::Graphics> {
     Quad(xr::CompositionLayerQuad<'a, G>),
     // Curved overlays
     Cylinder(xr::CompositionLayerCylinderKHR<'a, G>),
-    // Skybox
+    // Skybox (reserved for KHR_composition_layer_equirect2)
+    #[allow(dead_code)]
     Equirect2(xr::CompositionLayerEquirect2KHR<'a, G>),
 }
 
@@ -472,9 +444,6 @@ pub struct OverlaySessionData {
 enum OverlayKind {
     Quad,
     Curved { curvature: f32 },
-    // Reserved for future KHR_composition_layer_equirect2 skybox path.
-    #[allow(dead_code)]
-    Sphere,
 }
 
 struct Overlay {
@@ -570,54 +539,38 @@ impl Overlay {
                 debug!("received invalid overlay texture handle");
                 return Err(vr::EVROverlayError::InvalidTexture);
             };
-            // Use the game's declared color space; the shader manually decodes
-            // sRGB so the SRGB swapchain round-trips correctly through the
-            // compositor's own gamma encoding.
-            let overlay_color_space = texture.eColorSpace;
             let mut tex_swapchain_info =
-                backend.swapchain_info_for_texture(b_texture, texture_bounds, overlay_color_space);
+                backend.swapchain_info_for_texture(b_texture, texture_bounds, texture.eColorSpace);
             // OpenComposite creates overlay swapchains with arraySize=1; some runtimes (e.g. Monado)
             // do not render quad layers correctly when a multi-array swapchain is used.
             tex_swapchain_info.array_size = 1;
-            let mut create_swapchain = || -> Result<SwapchainData<G::Api>, vr::EVROverlayError> {
+            let mut create_swapchain = || {
                 let mut info = backend.swapchain_info_for_texture(
                     b_texture,
                     texture_bounds,
-                    overlay_color_space,
+                    texture.eColorSpace,
                 );
                 info.array_size = 1;
                 let initial_format = info.format;
                 session_data.check_format::<G>(&mut info);
-                let swapchain = session_data.create_swapchain(&info).map_err(|e| {
-                    log::warn!("create_swapchain failed for overlay: {e:?}");
-                    vr::EVROverlayError::InvalidTexture
-                })?;
+                let swapchain = session_data.create_swapchain(&info).unwrap();
                 let images = swapchain
                     .enumerate_images()
                     .expect("Couldn't enumerate swapchain images");
-                debug!(
-                    "overlay swapchain created: format={:?} (initial={:?}) size={}x{} array={}",
-                    G::to_nice_format(info.format),
-                    G::to_nice_format(initial_format),
-                    info.width,
-                    info.height,
-                    info.array_size,
-                );
                 backend.store_swapchain_images(images, info.format);
-                Ok(SwapchainData {
+                SwapchainData {
                     swapchain,
                     info,
                     initial_format,
-                })
+                }
             };
             let swapchain = {
-                let entry = map.entry(key).unwrap();
-                let data = match entry {
-                    slotmap::secondary::Entry::Occupied(o) => o.into_mut(),
-                    slotmap::secondary::Entry::Vacant(v) => v.insert(create_swapchain()?),
-                };
+                let data = map
+                    .entry(key)
+                    .unwrap()
+                    .or_insert_with(&mut create_swapchain);
                 if !is_usable_swapchain(&data.info, data.initial_format, &tex_swapchain_info) {
-                    *data = create_swapchain()?;
+                    *data = create_swapchain();
                 }
                 &mut data.swapchain
             };
@@ -1152,13 +1105,6 @@ impl vr::IVROverlay028_Interface for OverlayMan {
             // Preserve the diagonal scale (like OpenComposite does) before
             // decomposing to a pose which discards it.
             let scale = (transform.m[0][0], transform.m[1][1]);
-            debug!(
-                "raw transform matrix for {:?}:\n  [{:.4} {:.4} {:.4} {:.4}]\n  [{:.4} {:.4} {:.4} {:.4}]\n  [{:.4} {:.4} {:.4} {:.4}]",
-                overlay.name,
-                transform.m[0][0], transform.m[0][1], transform.m[0][2], transform.m[0][3],
-                transform.m[1][0], transform.m[1][1], transform.m[1][2], transform.m[1][3],
-                transform.m[2][0], transform.m[2][1], transform.m[2][2], transform.m[2][3],
-            );
             let xr_transform: xr::Posef = transform.into();
             let o = xr_transform.orientation;
             let q = Quat::from_xyzw(o.x, o.y, o.z, o.w).normalize();
@@ -1264,10 +1210,8 @@ impl vr::IVROverlay028_Interface for OverlayMan {
             .khr_composition_layer_cylinder
         {
             get_overlay!(self, handle, mut overlay);
-            debug!("SetOverlayCurvature {:?} = {value}", overlay.name);
             // Zero (or near-zero) curvature means "flat" in OpenVR semantics.
             // Treat as a plain quad rather than a degenerate cylinder (radius=inf).
-            // Matches OpenComposite which no-ops SetOverlayCurvature entirely.
             if value <= f32::EPSILON {
                 overlay.kind = OverlayKind::Quad;
             } else {
