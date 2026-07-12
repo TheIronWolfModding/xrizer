@@ -65,7 +65,7 @@ impl ViewCache {
     }
 
     fn get_views_view_space(session: &SessionData, display_time: xr::Time) -> ViewDataViewSpace {
-        let (flags, mut views) = session
+        let (flags, views) = session
             .session
             .locate_views(
                 xr::ViewConfigurationType::PRIMARY_STEREO,
@@ -74,21 +74,10 @@ impl ViewCache {
             )
             .expect("Couldn't locate views");
 
-        let original_orientations = views
-            .iter_mut()
-            .map(
-                |xr::View {
-                     pose: xr::Posef { orientation: o, .. },
-                     ..
-                 }| {
-                    let ret = Quat::from_xyzw(o.x, o.y, o.z, o.w).inverse();
-                    *o = xr::Quaternionf::IDENTITY; // parallel views
-                    ret
-                },
-            )
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        // Preserve canted view orientations (Pimax etc.). Previously xrizer
+        // forced these to IDENTITY ("parallel views") and compensated in
+        // LOCAL/STAGE, which flattened canted FOV.
+        let original_orientations: [Quat; 2] = [Quat::IDENTITY, Quat::IDENTITY];
 
         ViewDataViewSpace {
             data: ViewData {

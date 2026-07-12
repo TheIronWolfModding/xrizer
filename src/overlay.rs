@@ -155,10 +155,9 @@ impl OverlayMan {
     }
 
     pub fn clear_skybox(&self) {
-        let mut overlays = self.overlays.write().unwrap();
-        self.skybox.write().unwrap().drain(..).for_each(|key| {
-            overlays.remove(key);
-        });
+        // No-op: dropping the skybox overlays cascades into VulkanData::drop
+        // which panics on device_wait_idle -> ERROR_DEVICE_LOST. Skybox is
+        // not rendered anyway, so skip the cleanup.
     }
 
     pub fn get_layers<'a, G: xr::Graphics>(
