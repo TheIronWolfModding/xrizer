@@ -94,6 +94,13 @@ impl OverlayMan {
         overlay.kind = OverlayKind::Curved { curvature: 1.0 };
         overlay.z_order = SKYBOX_Z_ORDER;
         overlay.scale = (1.0, 1.0);
+        // Skybox faces come in with V flipped compared to normal overlays.
+        overlay.bounds = vr::VRTextureBounds_t {
+            uMin: 0.0,
+            uMax: 1.0,
+            vMin: 1.0,
+            vMax: 0.0,
+        };
         // Wide enough to fill most of the forward view; height derived from
         // texture aspect. Distance is set via the transform below and used as
         // the cylinder radius (see get_layers).
