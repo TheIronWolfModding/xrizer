@@ -121,6 +121,50 @@ compositor.
    regardless of timing mode.
 3. Patch xrizer to ignore `SetExplicitTimingMode` (force Implicit).
 
+**2026-07-12 update:** the HMD-black symptom on our stack turned
+out to be entirely caused by the canting bug below, not by the
+timing mode. Once cant was preserved, the world rendered.
+
+### Symptom 6: canted HMD (Pimax) shows a narrow, cropped FOV
+
+Pimax 5K XR has canted panels. On Windows / SteamVR, OpenVR
+handles this via asymmetric `GetProjectionRaw` + rotated
+`GetEyeToHeadTransform`. Under xrizer the effective FOV was
+tiny and the world looked cropped to a central slice — as if
+the eyes were parallel and the canted-away region was outside
+the projection frustum.
+
+**Cause:** `src/system.rs::ViewCache::get_views_view_space`
+explicitly flattened per-eye orientations to identity ("parallel
+views") and `get_views_other_space` multiplied out the cant from
+LOCAL/STAGE views too. So no matter what Monado reported,
+xrizer erased all cant on the way to the game.
+
+**Fix:** stop rewriting orientations. Keep OpenXR's per-eye
+`view.pose.orientation` as-is, and pass identity as the
+`view_data_orientations_inverse` so LOCAL/STAGE also carry the
+canted rotations through. Result: `GetEyeToHeadTransform` now
+returns a rotation-carrying matrix, `GetProjectionRaw` returns
+each eye's true asymmetric frustum, and the game renders the
+full canted FOV.
+
+Toggle for A/B testing at runtime (no rebuild required):
+- `touch /tmp/xrizer_no_cant` → old flatten behavior
+- `rm  -f /tmp/xrizer_no_cant` → preserve cant (new)
+
+### Side-fix: skybox `clear_skybox` DEVICE_LOST panic
+
+`IVRCompositor::ClearSkyboxOverride` → `OverlayMan::clear_skybox`
+→ drops skybox overlays → cascades into `VulkanData::drop` →
+`device.device_wait_idle().unwrap()` returns `ERROR_DEVICE_LOST`
+→ xrizer panics and takes the game down.
+
+We don't render the skybox anyway, so `clear_skybox` was made a
+no-op. The real fix is to either drop the `unwrap` on
+`device_wait_idle` or investigate why the temporary VulkanData
+holds a device that's already lost by the time skybox teardown
+happens. Filed under "later".
+
 ## Building xrizer 32-bit + 64-bit
 
 Prereqs (Mint/Ubuntu):
